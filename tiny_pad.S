@@ -95,6 +95,12 @@ gCol: .skip 4
 gTotal: .skip 4
 gGutter: .skip 4
 gWheel: .skip 4
+undoCount: .skip 4
+redoCount: .skip 4
+undoBusy: .skip 4
+undoTyping: .skip 4
+undoItems: .skip 1024
+redoItems: .skip 1024
 
 .text
 .globl start
@@ -234,8 +240,27 @@ WndProc:
     je   .Ltogglenum
     cmp  eax, 0x300                     // 편집 메뉴 ID = WM_CUT/COPY/PASTE/UNDO 메시지 번호
     jb   .Lzero
-    cmp  eax, 0x304
+    cmp  eax, 0x305
     ja   .Lzero
+    cmp  eax, 0x304
+    jne  1f
+    call UndoStep
+    jmp  .Lzero
+1:  cmp  eax, 0x305
+    jne  2f
+    call RedoStep
+    jmp  .Lzero
+2:
+    cmp  eax, 0x300
+    je   .Ledit_command_snapshot
+    cmp  eax, 0x302
+    jne  3f
+.Ledit_command_snapshot:
+    mov  [rbp - 8], eax
+    mov  dword ptr undoTyping[rip], 0
+    call PushUndo
+    mov  eax, [rbp - 8]
+3:
     mov  edx, eax
     xor  r8d, r8d
     xor  r9d, r9d
@@ -288,6 +313,9 @@ WndProc:
     call ConfirmDiscard
     test eax, eax
     jz   .Lzero
+    mov  dword ptr undoCount[rip], 0
+    mov  dword ptr redoCount[rip], 0
+    mov  dword ptr undoTyping[rip], 0
     mov  rcx, hEdit[rip]
     lea  rdx, emptyStr[rip]
     call SetWindowTextW
@@ -699,6 +727,9 @@ LoadFile:
     call SetWindowTextW
     test eax, eax
     jz   .Lld_fail
+    mov  dword ptr undoCount[rip], 0
+    mov  dword ptr redoCount[rip], 0
+    mov  dword ptr undoTyping[rip], 0
     call Adopt
     jmp  .Lld_free
 
@@ -767,7 +798,39 @@ EditProc:
     xor  eax, eax
     leave
     ret
-1:  mov  [rsp + 32], r9
+1:  cmp  edx, 0x0102                    // merge consecutive printable input
+    jne  .Ledit_keydown
+    cmp  r8d, 32
+    jb   .Lchar_boundary
+    cmp  r8d, 127
+    jae  .Lchar_boundary
+    cmp  dword ptr undoTyping[rip], 0
+    jne  .Ledit_forward
+    mov  dword ptr undoTyping[rip], 1
+    jmp  .Lrecord_char
+.Lchar_boundary:
+    mov  dword ptr undoTyping[rip], 0
+.Lrecord_char:
+    jmp  .Lrecord_snapshot
+.Ledit_keydown:
+    cmp  edx, 0x0100
+    jne  .Ledit_forward
+    mov  dword ptr undoTyping[rip], 0
+    cmp  r8d, 8                         // Backspace
+    je   .Lrecord_snapshot
+    cmp  r8d, 46                        // Delete
+    jne  .Ledit_forward
+.Lrecord_snapshot:
+    mov  [rbp - 16], rcx
+    mov  [rbp - 24], r8
+    mov  [rbp - 32], r9
+    call PushUndo
+    mov  rcx, [rbp - 16]
+    mov  r8, [rbp - 24]
+    mov  r9, [rbp - 32]
+    mov  edx, [rbp + 24]
+.Ledit_forward:
+    mov  [rsp + 32], r9
     mov  r9, r8
     mov  r8d, edx
     mov  rdx, rcx
@@ -787,6 +850,179 @@ EditProc:
 2:  mov  dword ptr gDirty[rip], 1
 3:  call Sync
 4:  mov  rax, [rbp - 8]
+    leave
+    ret
+
+// Snapshot the current text and selection on the undo stack.
+PushUndo:
+    push rbp
+    mov  rbp, rsp
+    sub  rsp, 80
+    mov  [rbp - 8], rbx
+    mov  [rbp - 16], rsi
+    mov  [rbp - 24], rdi
+    mov  eax, undoCount[rip]
+    cmp  eax, 64
+    jb   1f
+    mov  eax, 63
+1:  imul eax, eax, 16
+    lea  rdi, undoItems[rip]
+    add  rdi, rax
+    mov  rcx, hEdit[rip]
+    call GetWindowTextLengthW
+    mov  esi, eax
+    lea  rdx, [rsi*2 + 2]
+    xor  ecx, ecx
+    call GlobalAlloc
+    test rax, rax
+    jz   .Lpush_done
+    mov  [rdi], rax
+    mov  rcx, hEdit[rip]
+    mov  rdx, rax
+    lea  r8d, [rsi + 1]
+    call GetWindowTextW
+    mov  rcx, hEdit[rip]
+    mov  edx, EM_GETSEL
+    lea  r8, [rbp - 32]
+    lea  r9, [rbp - 36]
+    call SendMessageW
+    mov  eax, [rbp - 32]
+    mov  [rdi + 8], eax
+    mov  eax, [rbp - 36]
+    mov  [rdi + 12], eax
+    cmp  dword ptr undoCount[rip], 64
+    jae  2f
+    inc  dword ptr undoCount[rip]
+2:  mov  dword ptr redoCount[rip], 0
+.Lpush_done:
+    mov  rbx, [rbp - 8]
+    mov  rsi, [rbp - 16]
+    mov  rdi, [rbp - 24]
+    leave
+    ret
+
+UndoStep:
+    mov  dword ptr undoTyping[rip], 0
+    push rbp
+    mov  rbp, rsp
+    sub  rsp, 48
+    cmp  dword ptr undoCount[rip], 0
+    je   .Lundo_done
+    mov  dword ptr undoBusy[rip], 1
+    mov  eax, undoCount[rip]
+    dec  eax
+    imul eax, eax, 16
+    lea  rbx, undoItems[rip]
+    add  rbx, rax
+    mov  [rbp - 8], rbx
+    mov  ecx, 1
+    call PushStackSnapshot
+    mov  rbx, [rbp - 8]
+    mov  rcx, hEdit[rip]
+    mov  edx, WM_SETTEXT
+    xor  r8d, r8d
+    mov  r9, [rbx]
+    call SendMessageW
+    mov  rcx, hEdit[rip]
+    mov  edx, EM_SETSEL
+    mov  r8d, [rbx + 8]
+    mov  r9d, [rbx + 12]
+    call SendMessageW
+    mov  rcx, [rbx]
+    call GlobalFree
+    dec  dword ptr undoCount[rip]
+    mov  dword ptr undoBusy[rip], 0
+.Lundo_done:
+    leave
+    ret
+RedoStep:
+    mov  dword ptr undoTyping[rip], 0
+    push rbp
+    mov  rbp, rsp
+    sub  rsp, 48
+    cmp  dword ptr redoCount[rip], 0
+    je   .Lredo_done
+    mov  dword ptr undoBusy[rip], 1
+    mov  eax, redoCount[rip]
+    dec  eax
+    imul eax, eax, 16
+    lea  rbx, redoItems[rip]
+    add  rbx, rax
+    mov  [rbp - 8], rbx
+    xor  ecx, ecx
+    call PushStackSnapshot
+    mov  rbx, [rbp - 8]
+    mov  rcx, hEdit[rip]
+    mov  edx, WM_SETTEXT
+    xor  r8d, r8d
+    mov  r9, [rbx]
+    call SendMessageW
+    mov  rcx, hEdit[rip]
+    mov  edx, EM_SETSEL
+    mov  r8d, [rbx + 8]
+    mov  r9d, [rbx + 12]
+    call SendMessageW
+    mov  rcx, [rbx]
+    call GlobalFree
+    dec  dword ptr redoCount[rip]
+    mov  dword ptr undoBusy[rip], 0
+.Lredo_done:
+    leave
+    ret
+
+// ecx=0 push to undo, ecx=1 push to redo
+PushStackSnapshot:
+    push rbp
+    mov  rbp, rsp
+    sub  rsp, 80
+    mov  [rbp - 8], rbx
+    mov  [rbp - 16], rsi
+    mov  [rbp - 24], rdi
+    mov  [rbp - 40], ecx
+    lea  rdi, undoItems[rip]
+    test ecx, ecx
+    jz   1f
+    lea  rdi, redoItems[rip]
+1:  mov  eax, undoCount[rip]
+    test ecx, ecx
+    jz   2f
+    mov  eax, redoCount[rip]
+2:  cmp  eax, 64
+    jae  .Lstack_done
+    imul eax, eax, 16
+    add  rdi, rax
+    mov  rcx, hEdit[rip]
+    call GetWindowTextLengthW
+    mov  esi, eax
+    lea  rdx, [rsi*2 + 2]
+    xor  ecx, ecx
+    call GlobalAlloc
+    test rax, rax
+    jz   .Lstack_done
+    mov  [rdi], rax
+    mov  rcx, hEdit[rip]
+    mov  rdx, rax
+    lea  r8d, [rsi + 1]
+    call GetWindowTextW
+    mov  rcx, hEdit[rip]
+    mov  edx, EM_GETSEL
+    lea  r8, [rbp - 32]
+    lea  r9, [rbp - 36]
+    call SendMessageW
+    mov  eax, [rbp - 32]
+    mov  [rdi + 8], eax
+    mov  eax, [rbp - 36]
+    mov  [rdi + 12], eax
+    cmp  dword ptr [rbp - 40], 0
+    jne  3f
+    inc  dword ptr undoCount[rip]
+    jmp  4f
+3:  inc  dword ptr redoCount[rip]
+4:
+.Lstack_done:
+    mov  rbx, [rbp - 8]
+    mov  rsi, [rbp - 16]
+    mov  rdi, [rbp - 24]
     leave
     ret
 
